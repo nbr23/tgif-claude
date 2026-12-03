@@ -265,8 +265,8 @@
 
 	var CLAUDE_LANGS = {
 		en: {
-			detect:        /^Resets \w+ \d{1,2}:\d{2} [AP]M$/,
-			parse:         /Resets (\w+) (\d+):(\d+) ([AP]M)/,
+			detect:        /^Resets (?:at )?(?:\w+ )?\d{1,2}:\d{2} [AP]M$/,
+			parse:         /Resets (?:at )?(?:(\w+) )?(\d+):(\d+) ([AP]M)/,
 			relative:      /^Resets in /,
 			relParse:      /Resets in (?:(\d+)\s*d\s*)?(?:(\d+)\s*hr?\s*)?(?:(\d+)\s*min)?/,
 			days:          { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 },
@@ -571,8 +571,6 @@
 
 			var abs = text.match(lang.parse);
 			if (abs) {
-				var targetDay = lang.days[abs[1].slice(0, 3)];
-				if (targetDay === undefined) return null;
 				var hour = parseInt(abs[2], 10);
 				var minute = parseInt(abs[3], 10);
 				if (lang.ampm) {
@@ -583,8 +581,13 @@
 				var now = new Date();
 				var reset = new Date(now);
 				reset.setHours(hour, minute, 0, 0);
-				var daysUntil = (targetDay - now.getDay() + 7) % 7;
-				if (daysUntil === 0 && reset <= now) daysUntil = 7;
+				var daysUntil = reset <= now ? 1 : 0;
+				if (abs[1]) {
+					var targetDay = lang.days[abs[1].slice(0, 3)];
+					if (targetDay === undefined) return null;
+					daysUntil = (targetDay - now.getDay() + 7) % 7;
+					if (daysUntil === 0 && reset <= now) daysUntil = 7;
+				}
 				reset.setDate(reset.getDate() + daysUntil);
 				return reset - now;
 			}
