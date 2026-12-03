@@ -515,59 +515,12 @@
 		}
 
 		var row = findRow(resetEl);
-		var barContainer = row && row.querySelector(BAR_SELECTOR);
-		if (!barContainer) return;
+		if (!row) return;
 
 		var lastUpdatedEl = findLastUpdated(lang);
 
-		function updateSession() {
-			var existing = document.querySelector('[data-tgif="session"]');
-			if (existing) existing.remove();
-			var lel = Array.from(document.querySelectorAll('p, span')).find(function (p) {
-				return p.textContent.trim() === lang.sessionText;
-			});
-			if (!lel) return;
-			var sessionRow = findRow(lel);
-			if (!sessionRow) return;
-			var els = Array.from(sessionRow.querySelectorAll('p, span'));
-
-			var span = document.createElement('span');
-			span.dataset.tgif = 'session';
-
-			var sel = els.find(function (p) {
-				return lang.relative.test(p.textContent.trim());
-			});
-			if (sel) {
-				var ms = parseRelative(sel.textContent.trim(), lang.relParse);
-				if (ms === null) return;
-				var resetAt = roundToTenMinutes(new Date(Date.now() + ms));
-				span.textContent = ' (at ' + formatClockTime(lang, resetAt) + ')';
-				sel.appendChild(span);
-				return;
-			}
-
-			var startsEl = els.find(function (p) {
-				return lang.startsText.test(p.textContent.trim());
-			});
-			if (!startsEl) return;
-			var endAt = roundToTenMinutes(new Date(Date.now() + SESSION_MS));
-			span.textContent = ' (' + lang.wouldEndAt + ' ' + formatClockTime(lang, endAt) + ' ' + lang.ifStartedNow + ')';
-			startsEl.appendChild(span);
-		}
-
-		function updateWeeklyAt(msLeft) {
-			var existing = document.querySelector('[data-tgif="weekly-at"]');
-			if (existing) existing.remove();
-			if (!lang.relative.test(resetEl.textContent.trim())) return;
-			var resetAt = roundToHour(new Date(Date.now() + msLeft));
-			var span = document.createElement('span');
-			span.dataset.tgif = 'weekly-at';
-			span.textContent = ' (at ' + formatTooltipTime(lang, resetAt) + ')';
-			resetEl.appendChild(span);
-		}
-
-		function parseMsLeft() {
-			var text = resetEl.textContent.trim();
+		function parseMsLeft(el) {
+			var text = el.textContent.trim();
 
 			var abs = text.match(lang.parse);
 			if (abs) {
@@ -595,48 +548,117 @@
 			return parseRelative(text, lang.relParse);
 		}
 
-		barContainer.style.position = 'relative';
+		function createPace(paceRow, paceResetEl) {
+			var bar = paceRow.querySelector(BAR_SELECTOR);
+			if (!bar) return null;
+			bar.style.position = 'relative';
 
-		var marker = createMarker();
-		barContainer.appendChild(marker);
+			var pace = { bar: bar, marker: createMarker(), label: document.createElement('div'), hoverState: null };
+			bar.appendChild(pace.marker);
+			attachHoverTooltip(bar, function () { return pace.hoverState; }, lang);
 
-		var hoverState = null;
-		attachHoverTooltip(barContainer, function () { return hoverState; }, lang);
+			pace.label.dataset.tgif = 'label';
+			pace.label.className = paceResetEl.className;
+			pace.label.style.width = '100%';
+			pace.label.style.whiteSpace = 'normal';
+			paceRow.appendChild(pace.label);
+			return pace;
+		}
 
-		var label = document.createElement('div');
-		label.dataset.tgif = 'label';
-		label.className = resetEl.className;
-		label.style.width = '100%';
-		label.style.whiteSpace = 'normal';
-		row.appendChild(label);
+		function renderRowPace(pace, msLeft, windowMs, formatTime) {
+			pace.marker.style.display = '';
+			pace.hoverState = renderPace(lang, pace.label, {
+				usagePct: readBarPct(pace.bar),
+				windowMs: windowMs,
+				msLeft: msLeft,
+				marker: pace.marker,
+				inverted: false,
+				formatTime: formatTime,
+			});
+		}
+
+		var sessionPace = null;
+
+		function hideSessionPace() {
+			if (!sessionPace) return;
+			sessionPace.marker.style.display = 'none';
+			sessionPace.label.textContent = '';
+			sessionPace.hoverState = null;
+		}
+
+		function updateSession() {
+			var existing = document.querySelector('[data-tgif="session"]');
+			if (existing) existing.remove();
+			var lel = Array.from(document.querySelectorAll('p, span')).find(function (p) {
+				return p.textContent.trim() === lang.sessionText;
+			});
+			if (!lel) return;
+			var sessionRow = findRow(lel);
+			if (!sessionRow) return;
+			var els = Array.from(sessionRow.querySelectorAll('p, span'));
+
+			var span = document.createElement('span');
+			span.dataset.tgif = 'session';
+
+			var sel = els.find(function (p) {
+				var text = p.textContent.trim();
+				return lang.detect.test(text) || lang.relative.test(text);
+			});
+			var ms = sel ? parseMsLeft(sel) : null;
+			if (ms !== null) {
+				if (!sessionPace) sessionPace = createPace(sessionRow, sel);
+				if (sessionPace) renderRowPace(sessionPace, ms, SESSION_MS, formatClockTime);
+				if (!lang.relative.test(sel.textContent.trim())) return;
+				var resetAt = roundToTenMinutes(new Date(Date.now() + ms));
+				span.textContent = ' (at ' + formatClockTime(lang, resetAt) + ')';
+				sel.appendChild(span);
+				return;
+			}
+
+			hideSessionPace();
+			var startsEl = els.find(function (p) {
+				return lang.startsText.test(p.textContent.trim());
+			});
+			if (!startsEl) return;
+			var endAt = roundToTenMinutes(new Date(Date.now() + SESSION_MS));
+			span.textContent = ' (' + lang.wouldEndAt + ' ' + formatClockTime(lang, endAt) + ' ' + lang.ifStartedNow + ')';
+			startsEl.appendChild(span);
+		}
+
+		function updateWeeklyAt(msLeft) {
+			var existing = document.querySelector('[data-tgif="weekly-at"]');
+			if (existing) existing.remove();
+			if (!lang.relative.test(resetEl.textContent.trim())) return;
+			var resetAt = roundToHour(new Date(Date.now() + msLeft));
+			var span = document.createElement('span');
+			span.dataset.tgif = 'weekly-at';
+			span.textContent = ' (at ' + formatTooltipTime(lang, resetAt) + ')';
+			resetEl.appendChild(span);
+		}
+
+		var weeklyPace = createPace(row, resetEl);
+		if (!weeklyPace) return;
 
 		function update() {
-			var usagePct = readBarPct(barContainer);
-
-			var msLeft = parseMsLeft();
+			var msLeft = parseMsLeft(resetEl);
 			if (msLeft === null) {
 				if (lang.startsText.test(resetEl.textContent.trim())) {
 					teardown();
 					runClaude();
 					return;
 				}
-				label.textContent = lang.parseError;
+				weeklyPace.label.textContent = lang.parseError;
 				return;
 			}
 
 			updateSession();
 			updateWeeklyAt(msLeft);
-			hoverState = renderPace(lang, label, {
-				usagePct: usagePct,
-				windowMs: WEEK_MS,
-				msLeft: msLeft,
-				marker: marker,
-				inverted: false,
-			});
+			renderRowPace(weeklyPace, msLeft, WEEK_MS, formatTooltipTime);
 		}
 
 		update();
 
+		track('intervals', setInterval(update, 60000));
 		if (lastUpdatedEl) {
 			var observer = track('observers', new MutationObserver(update));
 			observer.observe(lastUpdatedEl, { childList: true, subtree: true, characterData: true });
