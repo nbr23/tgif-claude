@@ -48,6 +48,20 @@
 		return lang.dayNames[date.getDay()] + ' ' + formatClockTime(lang, date);
 	}
 
+	function formatDateTime(lang, date) {
+		return lang.monthNames[date.getMonth()] + ' ' + date.getDate() + ' ' + formatClockTime(lang, date);
+	}
+
+	function monthBefore(ms) {
+		var date = new Date(ms);
+		var day = date.getUTCDate();
+		date.setUTCDate(1);
+		date.setUTCMonth(date.getUTCMonth() - 1);
+		var lastDay = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 0)).getUTCDate();
+		date.setUTCDate(Math.min(day, lastDay));
+		return date.getTime();
+	}
+
 	function formatDuration(ms) {
 		var days = Math.floor(ms / DAY_MS);
 		var hours = Math.floor((ms % DAY_MS) / HOUR_MS);
@@ -205,7 +219,7 @@
 			var pct = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
 			if (state.inverted) pct = 100 - pct;
 			var time = new Date(state.windowStartMs + (pct / 100) * state.windowMs);
-			tooltip.text.textContent = formatTooltipTime(lang, time);
+			tooltip.text.textContent = state.formatTime(lang, time);
 			tooltip.el.style.display = 'block';
 			tooltip.el.style.left = (e.clientX - (tooltip.el.offsetWidth / 2)) + 'px';
 			tooltip.el.style.top = (rect.top - tooltip.el.offsetHeight - 8) + 'px';
@@ -217,13 +231,14 @@
 
 	function renderPace(lang, label, opts) {
 		var usagePct = opts.usagePct;
+		var formatTime = opts.formatTime || formatTooltipTime;
 		var elapsedPct = Math.max(0, Math.min(100, ((opts.windowMs - opts.msLeft) / opts.windowMs) * 100));
 		var windowStartMs = Date.now() + opts.msLeft - opts.windowMs;
 
 		var delta = usagePct - elapsedPct;
 		var overPace = delta > 0;
 		var statusColor = overPace ? '#dc2626' : '#16a34a';
-		var usageTime = formatTooltipTime(lang, new Date(windowStartMs + (usagePct / 100) * opts.windowMs));
+		var usageTime = formatTime(lang, new Date(windowStartMs + (usagePct / 100) * opts.windowMs));
 		var deltaTimeStr = formatDuration(Math.abs(delta) / 100 * opts.windowMs) +
 			' ' + (overPace ? lang.ahead : lang.behind);
 
@@ -239,7 +254,13 @@
 			(delta >= 0 ? '+' : '') + delta.toFixed(1) + '% — ' + deltaTimeStr + '</b>' +
 			' <span style="opacity:0.7">(≈ ' + usageTime + ')</span>';
 
-		return { windowStartMs: windowStartMs, windowMs: opts.windowMs, inverted: opts.inverted };
+		return {
+			windowStartMs: windowStartMs,
+			windowMs: opts.windowMs,
+			inverted: opts.inverted,
+			elapsedPct: elapsedPct,
+			formatTime: formatTime,
+		};
 	}
 
 	var CLAUDE_LANGS = {
@@ -266,6 +287,15 @@
 			notFound:      'tgif-claude: weekly reset text not found',
 			weeklyHeading: 'Weekly limits',
 			weeklyText:    'This week',
+			monthlyText:   'Monthly limit',
+			monthlyReset:  /^Resets (?:\w+, )?(\w{3})\w* (\d{1,2}), (\d{1,2}):(\d{2}) ([AP]M)/,
+			spent:         /^\D*?([\d,]+(?:\.\d+)?) of (\D*?)([\d,]+(?:\.\d+)?) spent$/,
+			months:        { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 },
+			monthNames:    ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+			paceSpend:     'Pace:',
+			expected:      'vs',
+			expectedAfter: 'expected',
+			perDayLeft:    '/day left to cap',
 		},
 		fr: {
 			detect:        /^Réinitialisation \w{3}\. \d{1,2}:\d{2}$/,
@@ -293,11 +323,145 @@
 		},
 	};
 
+	var BAR_SELECTOR = '[role="meter"], [role="progressbar"]';
+
+	function expandDialog(el) {
+		var dialog = el.closest('[role="dialog"]');
+		if (!dialog) return;
+		dialog.style.maxWidth = 'none';
+		dialog.style.maxHeight = 'none';
+		dialog.style.width = '100vw';
+		dialog.style.height = '100vh';
+		dialog.style.inset = '0';
+		dialog.style.margin = '0';
+		dialog.style.borderRadius = '0';
+	}
+
+	function readBarPct(bar) {
+		var valueNow = bar.getAttribute('aria-valuenow');
+		if (valueNow !== null && valueNow !== '') return parseFloat(valueNow) || 0;
+		var fill = bar.querySelector('[style*="width"]') || bar.firstElementChild;
+		return (fill && parseFloat(fill.style.width)) || 0;
+	}
+
+	function findLastUpdated(lang) {
+		return Array.from(document.querySelectorAll('p, span')).find(function (p) {
+			return p.textContent.trim().startsWith(lang.lastUpdated);
+		});
+	}
+
+	function parseAmount(text) {
+		return parseFloat(text.replace(/,/g, ''));
+	}
+
+	function parseMonthlyReset(lang, text) {
+		var m = text.match(lang.monthlyReset);
+		if (!m) return null;
+		var month = lang.months[m[1].toLowerCase()];
+		if (month === undefined) return null;
+		var hour = parseInt(m[3], 10) % 12 + (m[5] === 'PM' ? 12 : 0);
+		var now = new Date();
+		var candidates = [0, 1].map(function (dy) {
+			return new Date(now.getFullYear() + dy, month, parseInt(m[2], 10), hour, parseInt(m[4], 10)).getTime();
+		}).filter(function (t) { return t > now.getTime(); });
+		return candidates.length ? candidates[0] : null;
+	}
+
+	function runClaudeMonthly(lang, meter) {
+		function matchesReset(el) {
+			var text = el.textContent.trim();
+			return lang.monthlyReset.test(text) || lang.relative.test(text);
+		}
+
+		var row = meter.parentElement;
+		while (row && !textNodes(row).some(matchesReset)) row = row.parentElement;
+		if (!row) { alert(lang.notFound); return; }
+
+		expandDialog(row);
+
+		meter.style.position = 'relative';
+		var marker = createMarker();
+		meter.appendChild(marker);
+
+		var hoverState = null;
+		attachHoverTooltip(meter, function () { return hoverState; }, lang);
+
+		var label = document.createElement('div');
+		label.dataset.tgif = 'label';
+		label.className = textNodes(row).find(matchesReset).parentElement.className;
+		label.style.width = '100%';
+		label.style.whiteSpace = 'normal';
+		row.appendChild(label);
+
+		function leaf(pattern) {
+			return textNodes(row).find(function (el) {
+				return !el.children.length && pattern.test(el.textContent.trim());
+			});
+		}
+
+		function readResetAt() {
+			var el = textNodes(row).find(matchesReset);
+			if (!el) return null;
+			var text = el.textContent.trim();
+			var abs = parseMonthlyReset(lang, text);
+			if (abs !== null) return abs;
+			var rel = parseRelative(text, lang.relParse);
+			return rel === null ? null : Date.now() + rel;
+		}
+
+		function renderSpend(elapsedPct, msLeft) {
+			var spentEl = leaf(lang.spent);
+			if (!spentEl) return;
+			var m = spentEl.textContent.trim().match(lang.spent);
+			var spent = parseAmount(m[1]);
+			var cap = parseAmount(m[3]);
+			var money = function (n) { return m[2] + n.toFixed(2); };
+			var expected = cap * elapsedPct / 100;
+			var diff = spent - expected;
+			var perDay = Math.max(0, cap - spent) / Math.max(msLeft / DAY_MS, 1 / 24);
+			label.insertAdjacentHTML('beforeend',
+				'<br>' + lang.paceSpend + ' <b style="color:' + (diff > 0 ? '#dc2626' : '#16a34a') + '">' +
+				(diff >= 0 ? '+' : '-') + money(Math.abs(diff)) + '</b> ' +
+				lang.expected + ' ' + money(expected) + ' ' + lang.expectedAfter +
+				' | <b>' + money(perDay) + '</b>' + lang.perDayLeft);
+		}
+
+		function update() {
+			var resetAt = readResetAt();
+			if (resetAt === null) {
+				label.textContent = lang.parseError;
+				return;
+			}
+			var msLeft = Math.max(0, resetAt - Date.now());
+			hoverState = renderPace(lang, label, {
+				usagePct: readBarPct(meter),
+				windowMs: resetAt - monthBefore(resetAt),
+				msLeft: msLeft,
+				marker: marker,
+				inverted: false,
+				formatTime: formatDateTime,
+			});
+			renderSpend(hoverState.elapsedPct, msLeft);
+		}
+
+		update();
+
+		track('intervals', setInterval(update, 60000));
+		var lastUpdatedEl = findLastUpdated(lang);
+		if (lastUpdatedEl) {
+			track('observers', new MutationObserver(update))
+				.observe(lastUpdatedEl, { childList: true, subtree: true, characterData: true });
+		}
+	}
+
 	function runClaude() {
 		var htmlLang = (document.documentElement.getAttribute('lang') || 'en').toLowerCase().split('-')[0];
 		var lang = CLAUDE_LANGS[htmlLang] || CLAUDE_LANGS.en;
 
-		var BAR_SELECTOR = '[role="meter"], [role="progressbar"]';
+		var monthlyMeter = lang.monthlyText && Array.from(document.querySelectorAll(BAR_SELECTOR)).find(function (el) {
+			return el.getAttribute('aria-label') === lang.monthlyText;
+		});
+		if (monthlyMeter) { runClaudeMonthly(lang, monthlyMeter); return; }
 
 		// The row is whichever ancestor of the label also holds the usage bar
 		function findRow(el) {
@@ -317,16 +481,7 @@
 		}
 		if (!weeklySection) { alert(lang.notFound); return; }
 
-		var dialog = weeklySection.closest('[role="dialog"]');
-		if (dialog) {
-			dialog.style.maxWidth = 'none';
-			dialog.style.maxHeight = 'none';
-			dialog.style.width = '100vw';
-			dialog.style.height = '100vh';
-			dialog.style.inset = '0';
-			dialog.style.margin = '0';
-			dialog.style.borderRadius = '0';
-		}
+		expandDialog(weeklySection);
 
 		var weeklyPs = Array.from(weeklySection.querySelectorAll('p, span'));
 
@@ -363,16 +518,7 @@
 		var barContainer = row && row.querySelector(BAR_SELECTOR);
 		if (!barContainer) return;
 
-		var lastUpdatedEl = Array.from(document.querySelectorAll('p, span')).find(function (p) {
-			return p.textContent.trim().startsWith(lang.lastUpdated);
-		});
-
-		function readUsagePct(bar) {
-			var valueNow = bar.getAttribute('aria-valuenow');
-			if (valueNow !== null && valueNow !== '') return parseFloat(valueNow) || 0;
-			var fill = bar.querySelector('[style*="width"]') || bar.firstElementChild;
-			return (fill && parseFloat(fill.style.width)) || 0;
-		}
+		var lastUpdatedEl = findLastUpdated(lang);
 
 		function updateSession() {
 			var existing = document.querySelector('[data-tgif="session"]');
@@ -462,7 +608,7 @@
 		row.appendChild(label);
 
 		function update() {
-			var usagePct = readUsagePct(barContainer);
+			var usagePct = readBarPct(barContainer);
 
 			var msLeft = parseMsLeft();
 			if (msLeft === null) {
