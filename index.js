@@ -391,7 +391,7 @@
 		label.className = textNodes(row).find(matchesReset).parentElement.className;
 		label.style.width = '100%';
 		label.style.whiteSpace = 'normal';
-		row.appendChild(label);
+		row.after(label);
 
 		function leaf(pattern) {
 			return textNodes(row).find(function (el) {
